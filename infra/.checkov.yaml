@@ -1,0 +1,30 @@
+framework:
+  - terraform
+quiet: true
+compact: true
+download-external-modules: false # AVM modules are third-party and pinned; scan this repo's code only
+skip-path:
+  - .terraform
+# Accepted demo trade-offs (plan sections 8.2, 12). Revisit before any non-demo use.
+# Check IDs are best-effort: confirm against the first checkov run and adjust.
+skip-check:
+  # Storage (state account): public endpoint kept because GitHub-hosted runner IPs change; Entra-only auth is enforced.
+  - CKV_AZURE_59   # storage public network access
+  - CKV_AZURE_35   # storage default network access Deny
+  - CKV2_AZURE_1   # storage customer-managed keys
+  - CKV2_AZURE_18  # storage CMK encryption
+  - CKV_AZURE_206  # storage replication (LRS chosen for cost)
+  # Key Vault (optional): public access, purge protection off for clean demo teardown.
+  - CKV_AZURE_109  # key vault firewall default deny
+  - CKV_AZURE_189  # key vault public network access
+  - CKV_AZURE_110  # key vault purge protection
+  - CKV2_AZURE_32  # key vault private endpoint
+  - CKV_AZURE_42   # key vault recoverable
+  # APIM: Developer tier has no SLA, zones or private endpoint; internal VNet mode is used instead.
+  - CKV_AZURE_107  # apim not on public network access
+  - CKV_AZURE_174  # apim public network access
+  - CKV_AZURE_173  # apim minimum API version
+  # Jumpbox: public IP by design (SSH from one allow-listed IP, key auth only).
+  - CKV_AZURE_119  # NIC public IP
+  - CKV_AZURE_50   # VM extensions
+  - CKV_AZURE_178  # linux vm ssh

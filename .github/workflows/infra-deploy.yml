@@ -1,0 +1,234 @@
+name: infra-deploy
+
+# main: plan dev -> approve (dev environment) -> apply dev + smoke test -> plan prod -> approve (prod environment) -> apply prod.
+# The apply jobs apply the SAVED plan from the plan job. The plan artifact is ENCRYPTED because this is a public repo
+# and a plan file contains variable values (email, CIDR, keys) and the Application Insights key.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.16.4"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  plan-dev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev-plan
+    concurrency:
+      group: tf-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+    defaults:
+      run:
+        working-directory: infra/envs/dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - run: terraform init -input=false
+      - run: terraform plan -input=false -var-file=dev.tfvars -out=tfplan -no-color
+      - name: summary (addresses and actions only)
+        run: |
+          terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
+          "$GITHUB_WORKSPACE/infra/scripts/plan-summary.sh" "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/plan.json"
+      - name: encrypt plan
+        run: |
+          test -n "$PLAN_PASSPHRASE" || { echo "PLAN_ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in tfplan -out tfplan.enc -pass env:PLAN_PASSPHRASE
+          rm -f tfplan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-dev
+          path: infra/envs/dev/tfplan.enc
+          retention-days: 3
+          if-no-files-found: error
+
+  apply-dev:
+    needs: plan-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # Developer-tier APIM create / VNet changes take 30-60+ minutes. Never cancel a running apply.
+    environment: dev # required reviewer approval happens here
+    concurrency:
+      group: tf-dev-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+    defaults:
+      run:
+        working-directory: infra/envs/dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-dev
+          path: infra/envs/dev
+      - run: openssl enc -d -aes-256-cbc -pbkdf2 -in tfplan.enc -out tfplan -pass env:PLAN_PASSPHRASE
+      - run: terraform init -input=false
+      - name: terraform apply (saved plan)
+        run: terraform apply -input=false -no-color tfplan
+      - name: management-plane smoke tests
+        run: ../../scripts/smoke-test.sh
+      - name: cleanup plan
+        if: always()
+        run: rm -f tfplan tfplan.enc
+
+  plan-prod:
+    needs: apply-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: prod-plan
+    concurrency:
+      group: tf-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+    defaults:
+      run:
+        working-directory: infra/envs/prod
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - run: terraform init -input=false
+      - run: terraform plan -input=false -var-file=prod.tfvars -out=tfplan -no-color
+      - name: summary (addresses and actions only)
+        run: |
+          terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
+          "$GITHUB_WORKSPACE/infra/scripts/plan-summary.sh" "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/plan.json"
+      - name: encrypt plan
+        run: |
+          test -n "$PLAN_PASSPHRASE" || { echo "PLAN_ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in tfplan -out tfplan.enc -pass env:PLAN_PASSPHRASE
+          rm -f tfplan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-prod
+          path: infra/envs/prod/tfplan.enc
+          retention-days: 3
+          if-no-files-found: error
+
+  apply-prod:
+    needs: plan-prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: prod # required reviewer approval (user is sole reviewer; prevent self-review stays OFF); restrict to main
+    concurrency:
+      group: tf-prod-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+    defaults:
+      run:
+        working-directory: infra/envs/prod
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-prod
+          path: infra/envs/prod
+      - run: openssl enc -d -aes-256-cbc -pbkdf2 -in tfplan.enc -out tfplan -pass env:PLAN_PASSPHRASE
+      - run: terraform init -input=false
+      - name: terraform apply (saved plan)
+        run: terraform apply -input=false -no-color tfplan
+      - name: management-plane smoke tests
+        run: ../../scripts/smoke-test.sh
+      - name: cleanup plan
+        if: always()
+        run: rm -f tfplan tfplan.enc

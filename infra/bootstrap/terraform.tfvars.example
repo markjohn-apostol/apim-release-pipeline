@@ -1,0 +1,5 @@
+# Copy to bootstrap.auto.tfvars (git-ignored) and fill in. NEVER commit real values: this repo is public.
+budget_alert_email = "you@example.com" # same address you use for the APIM publisher email (GitHub variable APIM_PUBLISHER_EMAIL)
+# budget_amount      = 100              # USD per environment resource group; placeholder, confirm
+# budget_start_date  = "2026-12-01T00:00:00Z"
+# tags = { costCenter = "TODO", owner = "TODO" }

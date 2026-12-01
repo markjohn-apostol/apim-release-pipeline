@@ -1,0 +1,30 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+tfplan.*
+
+# Local variable files (may hold the SSH key, your IP, e-mail addresses).
+# Commit only the env .tfvars files that contain no personal data (dev.tfvars, prod.tfvars).
+*.auto.tfvars
+*.auto.tfvars.json
+*.local.tfvars
+local.tfvars
+secrets.tfvars
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Keep the provider lock files
+!.terraform.lock.hcl
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

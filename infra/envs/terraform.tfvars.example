@@ -1,0 +1,7 @@
+# Local runs only. Copy to infra/envs/<env>/local.auto.tfvars (git-ignored) and fill in. NEVER commit real values.
+# In the pipeline these come from GitHub: vars.APIM_PUBLISHER_EMAIL / APIM_PUBLISHER_NAME,
+# secrets.ADMIN_SOURCE_CIDR / ADMIN_SSH_PUBLIC_KEY.
+publisher_email      = "you@example.com"
+publisher_name       = "mapostol"
+admin_source_cidr    = "203.0.113.7/32"                 # your public IP /32 (placeholder)
+admin_ssh_public_key = "ssh-ed25519 AAAAC3...placeholder" # contents of your .pub file (placeholder)

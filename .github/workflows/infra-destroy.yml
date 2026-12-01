@@ -1,0 +1,153 @@
+name: infra-destroy
+
+# MANUAL ONLY. Tears down an environment (or just APIM + jumpbox, to save cost) after a typed confirmation and an
+# approval in the protected environment. Bootstrap resources (state, identities, RGs, budgets) are never touched.
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Environment to destroy"
+        type: choice
+        options: [dev, prod]
+        required: true
+      scope:
+        description: "apim_and_vm = only the APIM instance, its DNS/logger and the jumpbox (cheapest way to stop costs); whole_env = everything Terraform manages in this env"
+        type: choice
+        options: [apim_and_vm, whole_env]
+        default: apim_and_vm
+        required: true
+      confirm:
+        description: "Type: destroy <env>   (for example: destroy dev)"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.16.4"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  plan-destroy:
+    name: plan destroy ${{ inputs.env }}
+    if: github.ref == 'refs/heads/main' && inputs.confirm == format('destroy {0}', inputs.env)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.env }}-plan
+    concurrency:
+      group: tf-${{ inputs.env }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+      TARGET_ENV: ${{ inputs.env }}
+      SCOPE: ${{ inputs.scope }}
+    defaults:
+      run:
+        working-directory: infra/envs/${{ inputs.env }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - run: terraform init -input=false
+      - name: terraform plan -destroy
+        run: |
+          args=()
+          if [ "$SCOPE" = "apim_and_vm" ]; then
+            # -target is used deliberately here: partial teardown to save cost. Dependents are destroyed with them.
+            args+=(-target=module.platform.module.apim)
+            args+=(-target=module.platform.module.apim_dns)
+            args+=(-target=module.platform.azurerm_api_management_logger.appinsights)
+            args+=(-target=module.platform.module.jumpbox)
+          fi
+          terraform plan -destroy -input=false -var-file="${TARGET_ENV}.tfvars" "${args[@]}" -out=tfplan -no-color
+      - name: summary (addresses and actions only)
+        run: |
+          terraform show -json tfplan > "$RUNNER_TEMP/plan.json"
+          {
+            echo "### DESTROY plan: ${TARGET_ENV} (${SCOPE})"
+            "$GITHUB_WORKSPACE/infra/scripts/plan-summary.sh" "$RUNNER_TEMP/plan.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/plan.json"
+      - name: encrypt plan
+        run: |
+          test -n "$PLAN_PASSPHRASE" || { echo "PLAN_ARTIFACT_PASSPHRASE secret is not set"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in tfplan -out tfplan.enc -pass env:PLAN_PASSPHRASE
+          rm -f tfplan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-destroy-${{ inputs.env }}
+          path: infra/envs/${{ inputs.env }}/tfplan.enc
+          retention-days: 1
+          if-no-files-found: error
+
+  destroy:
+    name: destroy ${{ inputs.env }}
+    needs: plan-destroy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: ${{ inputs.env }} # required reviewer approval happens here, after the destroy plan is visible in the run summary
+    concurrency:
+      group: tf-${{ inputs.env }}-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_publisher_email: ${{ vars.APIM_PUBLISHER_EMAIL }}
+      TF_VAR_publisher_name: ${{ vars.APIM_PUBLISHER_NAME }}
+      TF_VAR_admin_source_cidr: ${{ secrets.ADMIN_SOURCE_CIDR }}
+      TF_VAR_admin_ssh_public_key: ${{ secrets.ADMIN_SSH_PUBLIC_KEY }}
+      PLAN_PASSPHRASE: ${{ secrets.PLAN_ARTIFACT_PASSPHRASE }}
+    defaults:
+      run:
+        working-directory: infra/envs/${{ inputs.env }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-destroy-${{ inputs.env }}
+          path: infra/envs/${{ inputs.env }}
+      - run: openssl enc -d -aes-256-cbc -pbkdf2 -in tfplan.enc -out tfplan -pass env:PLAN_PASSPHRASE
+      - run: terraform init -input=false
+      - name: terraform apply (saved destroy plan)
+        run: terraform apply -input=false -no-color tfplan
+      - name: cleanup plan
+        if: always()
+        run: rm -f tfplan tfplan.enc
